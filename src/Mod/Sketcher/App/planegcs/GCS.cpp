@@ -6578,6 +6578,14 @@ void System::identifyConflictingRedundantFromGroups(
         }
         ~SubSystemsOwner()
         {
+            // An exception inside a solve leaves the constraints redirected to that SubSystem's
+            // parameter copies (solve_* reverts them only on return): point them back to the
+            // parameters before the copies are freed. revertParams() does not allocate.
+            for (SubSystem* subsystem : subsystems) {
+                if (subsystem) {
+                    subsystem->revertParams();
+                }
+            }
             release();
         }
     } subSysTmpOwner {subSysTmp};
