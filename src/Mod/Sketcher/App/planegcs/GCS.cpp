@@ -47,6 +47,7 @@
 #endif
 
 #include <algorithm>
+#include <exception>
 #include <future>
 #include <iostream>
 #include <limits>
@@ -491,6 +492,7 @@ System::System()
     , componentwiseDiagnosisSolve(false)
     , componentwiseDiagnosis(false)
     , diagnosisComponents(0)
+    , rethrowDiagnosisTaskException(false)
     , sparseStepCalls(0)
     , sparseStepPassLimit(0)
     , dogLegGaussStep(FullPivLU)
@@ -5159,6 +5161,21 @@ int System::diagnose(Algorithm alg)
     // The Jacobian has been reduced to:
     // 1. only contain driving constraints, but keep a full size (zero padded).
     // 2. remove the parameters of the values of driven constraints.
+
+    // With rethrowDiagnosisTaskException, an exception from here on leaves no result:
+    // hasDiagnosis is set below, before the QR decompositions.
+    struct InvalidateOnException
+    {
+        System& system;
+        const int exceptions;
+        ~InvalidateOnException()
+        {
+            if (system.rethrowDiagnosisTaskException && std::uncaught_exceptions() > exceptions) {
+                system.invalidateDiagnosis();
+            }
+        }
+    } invalidateOnException {*this, std::uncaught_exceptions()};
+
     Eigen::MatrixXd J;
 
     // maps the index of the rows of the reduced jacobian matrix (solver constraints) to
@@ -5273,14 +5290,24 @@ int System::diagnose(Algorithm alg)
         //
         // identifyDependentParametersDenseQR(J, jacobianconstraintmap, pdiagnoselist, true)
         //
-        auto fut = std::async(
-            &System::identifyDependentParametersDenseQR,
-            this,
-            J,
-            jacobianconstraintmap,
-            pdiagnoselist,
-            true
-        );
+        // With rethrowDiagnosisTaskException the dependent parameters are identified here, in the
+        // calling thread, before the QR of J^T, so an exception (for example std::bad_alloc) reaches
+        // the caller; upstream's std::async moves its copies of the arguments inside the library's
+        // own noexcept code, where std::bad_alloc ends the process.
+        std::future<void> fut;
+        if (rethrowDiagnosisTaskException) {
+            identifyDependentParametersDenseQR(J, jacobianconstraintmap, pdiagnoselist, true);
+        }
+        else {
+            fut = std::async(
+                &System::identifyDependentParametersDenseQR,
+                this,
+                J,
+                jacobianconstraintmap,
+                pdiagnoselist,
+                true
+            );
+        }
 
         makeDenseQRDecomposition(J, jacobianconstraintmap, qrJT, rank, R);
 
@@ -5293,7 +5320,9 @@ int System::diagnose(Algorithm alg)
         // identifyDependentGeometryParametersInTransposedJacobianDenseQRDecomposition( qrJT,
         // pdiagnoselist, paramsNum, rank);
 
-        fut.wait();  // wait for the execution of identifyDependentParametersSparseQR to finish
+        if (fut.valid()) {
+            fut.wait();  // wait for the execution of identifyDependentParametersSparseQR to finish
+        }
 
         dofs = paramsNum - rank;  // unless overconstraint, which will be overridden below
 
@@ -5350,14 +5379,24 @@ int System::diagnose(Algorithm alg)
         // auto fut =
         // std::async(std::launch::deferred,&System::identifyDependentParametersSparseQR, this,
         // J, jacobianconstraintmap, pdiagnoselist, false);
-        auto fut = std::async(
-            &System::identifyDependentParametersSparseQR,
-            this,
-            J,
-            jacobianconstraintmap,
-            pdiagnoselist,
-            /*silent=*/true
-        );
+        // With rethrowDiagnosisTaskException the dependent parameters are identified here, in the
+        // calling thread, before the QR of J^T, so an exception (for example std::bad_alloc) reaches
+        // the caller; upstream's std::async moves its copies of the arguments inside the library's
+        // own noexcept code, where std::bad_alloc ends the process.
+        std::future<void> fut;
+        if (rethrowDiagnosisTaskException) {
+            identifyDependentParametersSparseQR(J, jacobianconstraintmap, pdiagnoselist, /*silent=*/true);
+        }
+        else {
+            fut = std::async(
+                &System::identifyDependentParametersSparseQR,
+                this,
+                J,
+                jacobianconstraintmap,
+                pdiagnoselist,
+                /*silent=*/true
+            );
+        }
 
         makeSparseQRDecomposition(
             J,
@@ -5372,7 +5411,9 @@ int System::diagnose(Algorithm alg)
         int paramsNum = SqrJT.rows();
         int constrNum = SqrJT.cols();
 
-        fut.wait();  // wait for the execution of identifyDependentParametersSparseQR to finish
+        if (fut.valid()) {
+            fut.wait();  // wait for the execution of identifyDependentParametersSparseQR to finish
+        }
 
         dofs = paramsNum - rank;  // unless overconstraint, which will be overridden below
 

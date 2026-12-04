@@ -355,6 +355,16 @@ public:
     // The number of components the last diagnose() factored componentwise (0 on every other path).
     // Components of a single row or a single parameter are not factored and not counted.
     int diagnosisComponents;
+    // If true, the whole-system diagnosis (the dense QR, and the sparse QR without
+    // sparseDiagnosis) identifies the dependent parameters in the calling thread instead of a
+    // std::async task, so an exception of that step, for example std::bad_alloc, reaches the caller,
+    // and any exception on that path clears every result: hasDiagnosed() is false and no dependent
+    // parameter or group remains. The results are those of the task. Upstream waits for the task
+    // with wait(), which drops its exception, so the diagnosis completes with the dependent
+    // parameters of a task that did not finish; and std::async moves its copies of the arguments in
+    // the library's own noexcept code, where std::bad_alloc ends the process. Default false: as
+    // upstream.
+    bool rethrowDiagnosisTaskException;
     // Statistics of DogLegGaussStep::SparseLeastNorm, never reset by the solver: the number of
     // Gauss-Newton steps taken, and the number of those whose refinement used all twelve passes without
     // the correction reaching 1e-14 of h (inconsistent or nearly singular systems).
