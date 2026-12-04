@@ -181,6 +181,13 @@ private:
 
     // diagnose() for sparseDiagnosis: sparse Jacobian, sparse QR and no dense R matrix.
     int diagnoseSparse(Algorithm alg);
+    // Clears every result of diagnose() after an exception: no diagnosis, no dependent parameters,
+    // an empty diagnosis matrix. Private; unrelated to the public invalidatedDiagnosis().
+    void clearDiagnosisAfterFailure();
+
+    // diagnoseSparse() for componentwiseDiagnosis: the QR decompositions per connected component of
+    // the reduced Jacobian, with the groups of all components merged.
+    int diagnoseComponentwise(Algorithm alg);
 
     void makeDenseQRDecomposition(
         const Eigen::MatrixXd& J,
@@ -327,6 +334,39 @@ public:
     // own); and a system with no unknown at all is solved as upstream (Success). Default false:
     // as upstream.
     bool componentwiseDiagnosisSolve;
+    // If true, the sparse diagnosis of sparseDiagnosis factors each connected component of the
+    // reduced Jacobian (driving constraints and diagnosed parameters joined by a nonzero entry) on
+    // its own: the QR of J, the QR of J^T and their dependency groups. Eigen's SparseQR places the
+    // Householder pivot of each column at the next row of the whole matrix, whatever component that
+    // row belongs to, so components factored together fill each other's factors. Each component is
+    // factored with its columns in the order COLAMD gives the whole matrix and at the default pivot
+    // threshold of the whole matrix, so in exact arithmetic its rank decisions and groups are those
+    // of the whole-system sparse QR; in floating point they agree up to rounding. Where the whole
+    // matrix's fill mixes components, its groups can keep rounding noise of another component above
+    // the 1e-10 group filter (large coordinates); a component's own factor has no such entry. The
+    // groups of all components are merged in the whole-system order, and the choice and
+    // confirmation of the redundant constraints run once on them, as for the whole system. A row or
+    // parameter without a nonzero entry forms a component of its own and is not factored: its group
+    // holds itself, as in the whole-system QR. The size rule is unchanged: with autoChooseAlgorithm
+    // true, a system of fewer than autoQRThreshold diagnosed parameters takes the whole-system
+    // dense QR. Without sparseDiagnosis, or without Eigen's sparse module, the switch has no
+    // effect. On an exception, such as std::bad_alloc, diagnose() clears every result
+    // (hasDiagnosed() is false). Default false: as upstream.
+    bool componentwiseDiagnosis;
+    // The number of components the last diagnose() factored componentwise (0 on every other path).
+    // Components of a single row or a single parameter are not factored and not counted.
+    int diagnosisComponents;
+    // If true, the whole-system diagnosis (the dense QR, and the sparse QR without
+    // sparseDiagnosis) identifies the dependent parameters in the calling thread instead of a
+    // std::async task, with the same results, so an exception of that step, for example
+    // std::bad_alloc, reaches the caller; and an exception anywhere in diagnose() after its input
+    // checks, on the dense, sparse or componentwise path, clears every result: hasDiagnosed() is
+    // false and no dependent parameter or group remains. Parameter values are then unspecified (they
+    // may hold the iterate of the redundancy confirmation). Upstream waits for the task with wait(),
+    // which drops its exception, so the diagnosis completes with the dependent parameters of a task
+    // that did not finish; and std::async moves its copies of the arguments in the library's own
+    // noexcept code, where std::bad_alloc ends the process. Default false: as upstream.
+    bool rethrowDiagnosisTaskException;
     // Statistics of DogLegGaussStep::SparseLeastNorm, never reset by the solver: the number of
     // Gauss-Newton steps taken, and the number of those whose refinement used all twelve passes without
     // the correction reaching 1e-14 of h (inconsistent or nearly singular systems).
@@ -738,6 +778,11 @@ public:
     int dofsNumber() const
     {
         return hasDiagnosis ? dofs : -1;
+    }
+    // true when the results of the last diagnose() are valid
+    bool hasDiagnosed() const
+    {
+        return hasDiagnosis;
     }
     void getConflicting(VEC_I& conflictingOut) const
     {

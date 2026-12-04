@@ -47,6 +47,7 @@
 #endif
 
 #include <algorithm>
+#include <exception>
 #include <future>
 #include <iostream>
 #include <limits>
@@ -489,6 +490,9 @@ System::System()
     , autoQRThreshold(1000)
     , sparseDiagnosis(false)
     , componentwiseDiagnosisSolve(false)
+    , componentwiseDiagnosis(false)
+    , diagnosisComponents(0)
+    , rethrowDiagnosisTaskException(false)
     , sparseStepCalls(0)
     , sparseStepPassLimit(0)
     , dogLegGaussStep(FullPivLU)
@@ -5096,6 +5100,7 @@ int System::diagnose(Algorithm alg)
     //         constraints with 0 should be used carefully.
     hasDiagnosis = false;
     diagnosisSupplied = false;
+    diagnosisComponents = 0;
     if (!hasUnknowns) {
         dofs = -1;
         return dofs;
@@ -5127,6 +5132,20 @@ int System::diagnose(Algorithm alg)
     redundantTags.clear();
     partiallyRedundantTags.clear();
 
+    // With rethrowDiagnosisTaskException, an exception from here on leaves no result on any path
+    // (dense, sparse or componentwise): each sets hasDiagnosis before its QR decompositions.
+    struct ClearOnException
+    {
+        System& system;
+        const int exceptions;
+        ~ClearOnException()
+        {
+            if (system.rethrowDiagnosisTaskException && std::uncaught_exceptions() > exceptions) {
+                system.clearDiagnosisAfterFailure();
+            }
+        }
+    } clearOnException {*this, std::uncaught_exceptions()};
+
 #ifdef EIGEN_SPARSEQR_COMPATIBLE
     if (sparseDiagnosis) {
         // upstream's size rule: below autoQRThreshold parameters the dense QR stays in use
@@ -5135,7 +5154,16 @@ int System::diagnose(Algorithm alg)
             return drivenParams.count(param) == 0;
         });
         if (!autoChooseAlgorithm || diagnosedParams >= autoQRThreshold) {
-            return diagnoseSparse(alg);
+            if (!componentwiseDiagnosis) {
+                return diagnoseSparse(alg);
+            }
+            try {
+                return diagnoseComponentwise(alg);
+            }
+            catch (...) {
+                clearDiagnosisAfterFailure();  // for example std::bad_alloc: no partial result remains
+                throw;
+            }
         }
     }
 #endif
@@ -5261,14 +5289,24 @@ int System::diagnose(Algorithm alg)
         //
         // identifyDependentParametersDenseQR(J, jacobianconstraintmap, pdiagnoselist, true)
         //
-        auto fut = std::async(
-            &System::identifyDependentParametersDenseQR,
-            this,
-            J,
-            jacobianconstraintmap,
-            pdiagnoselist,
-            true
-        );
+        // With rethrowDiagnosisTaskException the dependent parameters are identified here, in the
+        // calling thread, before the QR of J^T, so an exception (for example std::bad_alloc) reaches
+        // the caller; upstream's std::async moves its copies of the arguments inside the library's
+        // own noexcept code, where std::bad_alloc ends the process.
+        std::future<void> fut;
+        if (rethrowDiagnosisTaskException) {
+            identifyDependentParametersDenseQR(J, jacobianconstraintmap, pdiagnoselist, true);
+        }
+        else {
+            fut = std::async(
+                &System::identifyDependentParametersDenseQR,
+                this,
+                J,
+                jacobianconstraintmap,
+                pdiagnoselist,
+                true
+            );
+        }
 
         makeDenseQRDecomposition(J, jacobianconstraintmap, qrJT, rank, R);
 
@@ -5281,7 +5319,9 @@ int System::diagnose(Algorithm alg)
         // identifyDependentGeometryParametersInTransposedJacobianDenseQRDecomposition( qrJT,
         // pdiagnoselist, paramsNum, rank);
 
-        fut.wait();  // wait for the execution of identifyDependentParametersSparseQR to finish
+        if (fut.valid()) {
+            fut.wait();  // wait for the execution of identifyDependentParametersSparseQR to finish
+        }
 
         dofs = paramsNum - rank;  // unless overconstraint, which will be overridden below
 
@@ -5338,14 +5378,24 @@ int System::diagnose(Algorithm alg)
         // auto fut =
         // std::async(std::launch::deferred,&System::identifyDependentParametersSparseQR, this,
         // J, jacobianconstraintmap, pdiagnoselist, false);
-        auto fut = std::async(
-            &System::identifyDependentParametersSparseQR,
-            this,
-            J,
-            jacobianconstraintmap,
-            pdiagnoselist,
-            /*silent=*/true
-        );
+        // With rethrowDiagnosisTaskException the dependent parameters are identified here, in the
+        // calling thread, before the QR of J^T, so an exception (for example std::bad_alloc) reaches
+        // the caller; upstream's std::async moves its copies of the arguments inside the library's
+        // own noexcept code, where std::bad_alloc ends the process.
+        std::future<void> fut;
+        if (rethrowDiagnosisTaskException) {
+            identifyDependentParametersSparseQR(J, jacobianconstraintmap, pdiagnoselist, /*silent=*/true);
+        }
+        else {
+            fut = std::async(
+                &System::identifyDependentParametersSparseQR,
+                this,
+                J,
+                jacobianconstraintmap,
+                pdiagnoselist,
+                /*silent=*/true
+            );
+        }
 
         makeSparseQRDecomposition(
             J,
@@ -5360,7 +5410,9 @@ int System::diagnose(Algorithm alg)
         int paramsNum = SqrJT.rows();
         int constrNum = SqrJT.cols();
 
-        fut.wait();  // wait for the execution of identifyDependentParametersSparseQR to finish
+        if (fut.valid()) {
+            fut.wait();  // wait for the execution of identifyDependentParametersSparseQR to finish
+        }
 
         dofs = paramsNum - rank;  // unless overconstraint, which will be overridden below
 
@@ -5397,6 +5449,20 @@ int System::diagnose(Algorithm alg)
 #endif
 
     return dofs;
+}
+
+void System::clearDiagnosisAfterFailure()
+{
+    hasDiagnosis = false;
+    emptyDiagnoseMatrix = true;
+    dofs = -1;
+    redundant.clear();
+    conflictingTags.clear();
+    redundantTags.clear();
+    partiallyRedundantTags.clear();
+    pDependentParameters.clear();
+    pDependentParametersGroups.clear();
+    diagnosisComponents = 0;
 }
 
 void System::makeDenseQRDecomposition(
@@ -5677,10 +5743,8 @@ namespace
 // eliminateNonZerosOverPivotInUpperTriangularMatrix() exceeds 1e-10, in row order, followed by the
 // original column of j itself. That elimination turns R11 (the rank x rank block) into its diagonal
 // D and R12 into D R11^-1 R12, so each column is one sparse triangular solve and no dense R exists.
-std::vector<std::vector<int>> sparseDependencyGroups(
-    const Eigen::SparseQR<Eigen::SparseMatrix<double>, Eigen::COLAMDOrdering<int>>& qr,
-    int rank
-)
+template<typename SparseQRType>
+std::vector<std::vector<int>> sparseDependencyGroups(const SparseQRType& qr, int rank)
 {
     const Eigen::SparseMatrix<double>& R = qr.matrixR();
     const int cols = static_cast<int>(R.cols());
@@ -5714,6 +5778,67 @@ std::vector<std::vector<int>> sparseDependencyGroups(
             }
         }
         group.push_back(indices[j]);
+    }
+    return groups;
+}
+
+// Default pivot threshold of Eigen's SparseQR for the matrix A, as SparseQR::factorize() computes it
+// when no threshold is set: 20 (m + n) eps max |column|.
+double sparseQrDefaultThreshold(const Eigen::SparseMatrix<double>& A)
+{
+    const int m = static_cast<int>(A.rows());
+    const int n = static_cast<int>(A.cols());
+    double max2Norm = 0.0;
+    for (int j = 0; j < n; j++) {
+        max2Norm = std::max(max2Norm, A.col(j).norm());
+    }
+    if (max2Norm == 0.0) {
+        max2Norm = 1.0;
+    }
+    // in double: equal to Eigen's int product 20 (m + n) while that does not overflow, and finite after
+    return 20.0 * (static_cast<double>(m) + static_cast<double>(n)) * max2Norm
+        * Eigen::NumTraits<double>::epsilon();
+}
+
+// The groups of sparseDependencyGroups() for one connected component of A (J or its transpose), in
+// the column indices of A. rows and cols are the component's rows and columns of A in increasing
+// order, and localRow maps each of its rows to the row of the component. The columns are factored in
+// the order of position, the column order of the whole-system sparse QR, and at that QR's pivot
+// threshold, so the rank decisions and groups are those of the whole-system QR up to rounding.
+std::vector<std::vector<int>> sparseComponentGroups(
+    const Eigen::SparseMatrix<double>& A,
+    const std::vector<int>& rows,
+    const std::vector<int>& cols,
+    const std::vector<int>& localRow,
+    const Eigen::VectorXi& position,
+    double threshold,
+    int& rank
+)
+{
+    std::vector<int> order(cols);
+    std::ranges::sort(order, [&position](int a, int b) { return position[a] < position[b]; });
+    Eigen::SparseMatrix<double> block(static_cast<Eigen::Index>(rows.size()),
+                                      static_cast<Eigen::Index>(order.size()));
+    {
+        std::vector<Eigen::Triplet<double>> entries;
+        for (int k = 0; k < int(order.size()); ++k) {
+            for (Eigen::SparseMatrix<double>::InnerIterator it(A, order[k]); it; ++it) {
+                entries.emplace_back(localRow[it.row()], k, it.value());
+            }
+        }
+        block.setFromTriplets(entries.begin(), entries.end());
+        block.makeCompressed();
+    }
+
+    Eigen::SparseQR<Eigen::SparseMatrix<double>, Eigen::NaturalOrdering<int>> qr;
+    qr.setPivotThreshold(threshold);
+    qr.compute(block);
+    rank = static_cast<int>(qr.rank());
+    std::vector<std::vector<int>> groups = sparseDependencyGroups(qr, rank);
+    for (auto& group : groups) {
+        for (int& index : group) {
+            index = order[index];
+        }
     }
     return groups;
 }
@@ -5799,6 +5924,201 @@ int System::diagnoseSparse(Algorithm alg)
 
     return dofs;
 }
+
+#ifdef EIGEN_SPARSEQR_COMPATIBLE
+int System::diagnoseComponentwise(Algorithm alg)
+{
+    // diagnoseSparse() per connected component of the reduced Jacobian. Each component is factored
+    // on its own, so only the factors of one component are alive at a time; the groups of all
+    // components are merged before the redundant constraints are chosen and confirmed for the whole
+    // system. hasDiagnosis is set only on success; diagnose() clears every result on an exception.
+    std::map<int, int> jacobianconstraintmap;
+    GCS::VEC_pD pdiagnoselist;
+    std::map<int, int> tagmultiplicity;
+    int rank = 0;  // of J^T, summed over the components
+    int constrNum = 0;
+    int paramsNum = 0;
+    // (position of the group's own column in the whole-system QR, group) of the QR of J and of J^T
+    std::vector<std::pair<int, std::vector<int>>> parameterGroups;
+    std::vector<std::pair<int, std::vector<int>>> constraintGroups;
+    {
+        Eigen::SparseMatrix<double> J;
+        makeReducedJacobianSparse(J, jacobianconstraintmap, pdiagnoselist, tagmultiplicity);
+
+        dofs = static_cast<int>(pdiagnoselist.size());
+
+        if (J.rows() == 0) {
+            hasDiagnosis = true;
+            return dofs;
+        }
+        emptyDiagnoseMatrix = false;
+
+        if (J.cols() == 0) {
+            // every diagnosed parameter is driven: as the whole-system QR, which is not computed for
+            // an empty matrix, no rank, no group and DOF 0
+            dofs = 0;
+            hasDiagnosis = true;
+            return dofs;
+        }
+
+        constrNum = static_cast<int>(J.rows());
+        paramsNum = static_cast<int>(J.cols());
+        Eigen::SparseMatrix<double> JT = J.transpose();
+        JT.makeCompressed();
+
+        // the column order and the default pivot threshold of the whole-system sparse QR of J and J^T
+        Eigen::PermutationMatrix<Eigen::Dynamic, Eigen::Dynamic, int> orderJ;
+        Eigen::PermutationMatrix<Eigen::Dynamic, Eigen::Dynamic, int> orderJT;
+        Eigen::COLAMDOrdering<int> colamd;
+        colamd(J, orderJ);
+        colamd(JT, orderJT);
+        const Eigen::VectorXi positionJ = orderJ.indices();
+        const Eigen::VectorXi positionJT = orderJT.indices();
+        const double thresholdJ = sparseQrDefaultThreshold(J);
+        const double thresholdJT = sparseQrDefaultThreshold(JT);
+
+        // connected components: nodes 0 .. constrNum - 1 are the rows, the parameters follow
+        std::vector<int> parent(constrNum + paramsNum);
+        for (int node = 0; node < constrNum + paramsNum; ++node) {
+            parent[node] = node;
+        }
+        auto find = [&parent](int node) {
+            while (parent[node] != node) {
+                parent[node] = parent[parent[node]];
+                node = parent[node];
+            }
+            return node;
+        };
+        for (int col = 0; col < paramsNum; ++col) {
+            for (Eigen::SparseMatrix<double>::InnerIterator it(J, col); it; ++it) {
+                const int a = find(static_cast<int>(it.row()));
+                const int b = find(constrNum + col);
+                if (a != b) {
+                    parent[std::max(a, b)] = std::min(a, b);
+                }
+            }
+        }
+        std::vector<int> componentOf(constrNum + paramsNum, -1);
+        std::vector<std::vector<int>> componentRows;
+        std::vector<std::vector<int>> componentCols;
+        for (int node = 0; node < constrNum + paramsNum; ++node) {
+            const int root = find(node);
+            if (componentOf[root] < 0) {
+                componentOf[root] = static_cast<int>(componentRows.size());
+                componentRows.emplace_back();
+                componentCols.emplace_back();
+            }
+            if (node < constrNum) {
+                componentRows[componentOf[root]].push_back(node);
+            }
+            else {
+                componentCols[componentOf[root]].push_back(node - constrNum);
+            }
+        }
+        std::vector<int>().swap(parent);
+        std::vector<int>().swap(componentOf);
+
+        std::vector<int> localRow(constrNum, -1);    // row of J -> row of the component
+        std::vector<int> localParam(paramsNum, -1);  // parameter -> parameter of the component
+        // groups in the indices of J's rows or parameters, keyed by the position of their own column
+        auto keep = [](std::vector<std::pair<int, std::vector<int>>>& out,
+                       std::vector<std::vector<int>>&& groups,
+                       const Eigen::VectorXi& position) {
+            for (auto& group : groups) {
+                const int key = position[group.back()];
+                out.emplace_back(key, std::move(group));
+            }
+        };
+        for (std::size_t cid = 0; cid < componentRows.size(); ++cid) {
+            const std::vector<int>& rows = componentRows[cid];
+            const std::vector<int>& cols = componentCols[cid];
+            if (rows.empty()) {
+                // a parameter that no driving constraint depends on: a dependent group of its own
+                parameterGroups.emplace_back(positionJ[cols[0]], std::vector<int> {cols[0]});
+                continue;
+            }
+            if (cols.empty()) {
+                // a driving constraint without a nonzero gradient: a constraint group of its own
+                constraintGroups.emplace_back(positionJT[rows[0]], std::vector<int> {rows[0]});
+                continue;
+            }
+            for (int i = 0; i < int(rows.size()); ++i) {
+                localRow[rows[i]] = i;
+            }
+            for (int i = 0; i < int(cols.size()); ++i) {
+                localParam[cols[i]] = i;
+            }
+
+            ++diagnosisComponents;
+            // dependent parameters: QR of J, whose columns are the parameters
+            int nontransprank = 0;
+            keep(parameterGroups,
+                 sparseComponentGroups(J, rows, cols, localRow, positionJ, thresholdJ, nontransprank),
+                 positionJ);
+            // conflicting and redundant constraints: QR of the transpose of J
+            int componentRank = 0;
+            keep(constraintGroups,
+                 sparseComponentGroups(JT, cols, rows, localParam, positionJT, thresholdJT, componentRank),
+                 positionJT);
+            rank += componentRank;
+
+            for (const int row : rows) {
+                localRow[row] = -1;
+            }
+            for (const int col : cols) {
+                localParam[col] = -1;
+            }
+        }
+    }
+
+    // the whole-system order: by the position of the group's own column in the whole-system QR
+    auto byPosition = [](const auto& a, const auto& b) {
+        return a.first < b.first;
+    };
+    std::ranges::sort(parameterGroups, byPosition);
+    std::ranges::sort(constraintGroups, byPosition);
+
+    pDependentParametersGroups.resize(parameterGroups.size());
+    for (std::size_t g = 0; g < parameterGroups.size(); ++g) {
+        for (const int origCol : parameterGroups[g].second) {
+            pDependentParametersGroups[g].push_back(pdiagnoselist[origCol]);
+            pDependentParameters.push_back(pdiagnoselist[origCol]);
+        }
+    }
+    std::vector<std::pair<int, std::vector<int>>>().swap(parameterGroups);
+
+    dofs = paramsNum - rank;  // unless overconstraint, which will be overridden below
+
+    // Detecting conflicting or redundant constraints
+    if (constrNum > rank) {
+        std::vector<std::vector<Constraint*>> conflictGroups(constraintGroups.size());
+        for (std::size_t g = 0; g < constraintGroups.size(); ++g) {
+            for (const int origCol : constraintGroups[g].second) {
+                conflictGroups[g].push_back(clist[jacobianconstraintmap.at(origCol)]);
+            }
+        }
+        std::vector<std::pair<int, std::vector<int>>>().swap(constraintGroups);
+
+        int nonredundantconstrNum;
+        identifyConflictingRedundantFromGroups(
+            alg,
+            conflictGroups,
+            tagmultiplicity,
+            pdiagnoselist,
+            constrNum,
+            nonredundantconstrNum
+        );
+
+        if (paramsNum == rank && nonredundantconstrNum > rank) {
+            // over-constrained
+            dofs = paramsNum - nonredundantconstrNum;
+        }
+    }
+
+    hasDiagnosis = true;
+    return dofs;
+}
+#endif  // EIGEN_SPARSEQR_COMPATIBLE
 
 void System::identifyDependentParametersDenseQR(
     const Eigen::MatrixXd& J,
@@ -6054,7 +6374,8 @@ int System::solveRedundancyConfirmation(
 {
     if (!componentwiseDiagnosisSolve || params.empty()) {
         // params.empty(): no unknown at all, which upstream's single SubSystem solves as Success
-        subsystems.push_back(new SubSystem(clistTmp, params));
+        subsystems.push_back(nullptr);  // the slot first: a failed push_back leaks no SubSystem
+        subsystems.back() = new SubSystem(clistTmp, params);
         const int status = solve(subsystems.back(), true, alg, true);
         solved.push_back(status == Success ? 1 : 0);
         return status;
@@ -6110,7 +6431,8 @@ int System::solveRedundancyConfirmation(
             }
             continue;
         }
-        subsystems.push_back(new SubSystem(componentConstraints[cid], componentParams[cid]));
+        subsystems.push_back(nullptr);  // the slot first: a failed push_back leaks no SubSystem
+        subsystems.back() = new SubSystem(componentConstraints[cid], componentParams[cid]);
         const int status = solve(subsystems.back(), true, alg, true);
         solved.push_back(status == Success ? 1 : 0);
         res = std::max(res, status);
@@ -6243,6 +6565,30 @@ void System::identifyConflictingRedundantFromGroups(
     });
 
     std::vector<SubSystem*> subSysTmp;
+    // Owns the SubSystems of the confirmation solve, so an exception (for example std::bad_alloc)
+    // does not leak them. The parameters may then hold the confirmation iterate: as upstream, only
+    // a completed diagnosis returns them to the reference.
+    struct SubSystemsOwner
+    {
+        std::vector<SubSystem*>& subsystems;
+        void release()
+        {
+            deleteAllContent(subsystems);
+            subsystems.clear();
+        }
+        ~SubSystemsOwner()
+        {
+            // An exception inside a solve leaves the constraints redirected to that SubSystem's
+            // parameter copies (solve_* reverts them only on return): point them back to the
+            // parameters before the copies are freed. revertParams() does not allocate.
+            for (SubSystem* subsystem : subsystems) {
+                if (subsystem) {
+                    subsystem->revertParams();
+                }
+            }
+            release();
+        }
+    } subSysTmpOwner {subSysTmp};
     std::vector<char> subSysSolved;
     const int res = solveRedundancyConfirmation(clistTmp, pdiagnoselist, alg, subSysTmp, subSysSolved);
     // Upstream continues only when the one solve succeeded. Componentwise, the components that
@@ -6314,7 +6660,7 @@ void System::identifyConflictingRedundantFromGroups(
             constrNum--;
         }
     }
-    deleteAllContent(subSysTmp);
+    subSysTmpOwner.release();
 
     // simplified output of conflicting tags
     SET_I conflictingTagsSet;
