@@ -5132,6 +5132,20 @@ int System::diagnose(Algorithm alg)
     redundantTags.clear();
     partiallyRedundantTags.clear();
 
+    // With rethrowDiagnosisTaskException, an exception from here on leaves no result on any path
+    // (dense, sparse or componentwise): each sets hasDiagnosis before its QR decompositions.
+    struct ClearOnException
+    {
+        System& system;
+        const int exceptions;
+        ~ClearOnException()
+        {
+            if (system.rethrowDiagnosisTaskException && std::uncaught_exceptions() > exceptions) {
+                system.clearDiagnosisAfterFailure();
+            }
+        }
+    } clearOnException {*this, std::uncaught_exceptions()};
+
 #ifdef EIGEN_SPARSEQR_COMPATIBLE
     if (sparseDiagnosis) {
         // upstream's size rule: below autoQRThreshold parameters the dense QR stays in use
@@ -5147,7 +5161,7 @@ int System::diagnose(Algorithm alg)
                 return diagnoseComponentwise(alg);
             }
             catch (...) {
-                invalidateDiagnosis();  // for example std::bad_alloc: no partial result remains
+                clearDiagnosisAfterFailure();  // for example std::bad_alloc: no partial result remains
                 throw;
             }
         }
@@ -5161,21 +5175,6 @@ int System::diagnose(Algorithm alg)
     // The Jacobian has been reduced to:
     // 1. only contain driving constraints, but keep a full size (zero padded).
     // 2. remove the parameters of the values of driven constraints.
-
-    // With rethrowDiagnosisTaskException, an exception from here on leaves no result:
-    // hasDiagnosis is set below, before the QR decompositions.
-    struct InvalidateOnException
-    {
-        System& system;
-        const int exceptions;
-        ~InvalidateOnException()
-        {
-            if (system.rethrowDiagnosisTaskException && std::uncaught_exceptions() > exceptions) {
-                system.invalidateDiagnosis();
-            }
-        }
-    } invalidateOnException {*this, std::uncaught_exceptions()};
-
     Eigen::MatrixXd J;
 
     // maps the index of the rows of the reduced jacobian matrix (solver constraints) to
@@ -5452,9 +5451,10 @@ int System::diagnose(Algorithm alg)
     return dofs;
 }
 
-void System::invalidateDiagnosis()
+void System::clearDiagnosisAfterFailure()
 {
     hasDiagnosis = false;
+    emptyDiagnoseMatrix = true;
     dofs = -1;
     redundant.clear();
     conflictingTags.clear();

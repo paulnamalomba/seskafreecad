@@ -181,8 +181,9 @@ private:
 
     // diagnose() for sparseDiagnosis: sparse Jacobian, sparse QR and no dense R matrix.
     int diagnoseSparse(Algorithm alg);
-    // Clears every result of diagnose() after a failure: no diagnosis, no dependent parameters.
-    void invalidateDiagnosis();
+    // Clears every result of diagnose() after an exception: no diagnosis, no dependent parameters,
+    // an empty diagnosis matrix. Private; unrelated to the public invalidatedDiagnosis().
+    void clearDiagnosisAfterFailure();
 
     // diagnoseSparse() for componentwiseDiagnosis: the QR decompositions per connected component of
     // the reduced Jacobian, with the groups of all components merged.
@@ -357,13 +358,14 @@ public:
     int diagnosisComponents;
     // If true, the whole-system diagnosis (the dense QR, and the sparse QR without
     // sparseDiagnosis) identifies the dependent parameters in the calling thread instead of a
-    // std::async task, so an exception of that step, for example std::bad_alloc, reaches the caller,
-    // and any exception on that path clears every result: hasDiagnosed() is false and no dependent
-    // parameter or group remains. The results are those of the task. Upstream waits for the task
-    // with wait(), which drops its exception, so the diagnosis completes with the dependent
-    // parameters of a task that did not finish; and std::async moves its copies of the arguments in
-    // the library's own noexcept code, where std::bad_alloc ends the process. Default false: as
-    // upstream.
+    // std::async task, with the same results, so an exception of that step, for example
+    // std::bad_alloc, reaches the caller; and an exception anywhere in diagnose() after its input
+    // checks, on the dense, sparse or componentwise path, clears every result: hasDiagnosed() is
+    // false and no dependent parameter or group remains. Parameter values are then unspecified (they
+    // may hold the iterate of the redundancy confirmation). Upstream waits for the task with wait(),
+    // which drops its exception, so the diagnosis completes with the dependent parameters of a task
+    // that did not finish; and std::async moves its copies of the arguments in the library's own
+    // noexcept code, where std::bad_alloc ends the process. Default false: as upstream.
     bool rethrowDiagnosisTaskException;
     // Statistics of DogLegGaussStep::SparseLeastNorm, never reset by the solver: the number of
     // Gauss-Newton steps taken, and the number of those whose refinement used all twelve passes without
