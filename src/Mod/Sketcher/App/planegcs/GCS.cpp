@@ -6374,7 +6374,8 @@ int System::solveRedundancyConfirmation(
 {
     if (!componentwiseDiagnosisSolve || params.empty()) {
         // params.empty(): no unknown at all, which upstream's single SubSystem solves as Success
-        subsystems.push_back(new SubSystem(clistTmp, params));
+        subsystems.push_back(nullptr);  // the slot first: a failed push_back leaks no SubSystem
+        subsystems.back() = new SubSystem(clistTmp, params);
         const int status = solve(subsystems.back(), true, alg, true);
         solved.push_back(status == Success ? 1 : 0);
         return status;
@@ -6430,7 +6431,8 @@ int System::solveRedundancyConfirmation(
             }
             continue;
         }
-        subsystems.push_back(new SubSystem(componentConstraints[cid], componentParams[cid]));
+        subsystems.push_back(nullptr);  // the slot first: a failed push_back leaks no SubSystem
+        subsystems.back() = new SubSystem(componentConstraints[cid], componentParams[cid]);
         const int status = solve(subsystems.back(), true, alg, true);
         solved.push_back(status == Success ? 1 : 0);
         res = std::max(res, status);
@@ -6563,6 +6565,22 @@ void System::identifyConflictingRedundantFromGroups(
     });
 
     std::vector<SubSystem*> subSysTmp;
+    // Owns the SubSystems of the confirmation solve, so an exception (for example std::bad_alloc)
+    // does not leak them. The parameters may then hold the confirmation iterate: as upstream, only
+    // a completed diagnosis returns them to the reference.
+    struct SubSystemsOwner
+    {
+        std::vector<SubSystem*>& subsystems;
+        void release()
+        {
+            deleteAllContent(subsystems);
+            subsystems.clear();
+        }
+        ~SubSystemsOwner()
+        {
+            release();
+        }
+    } subSysTmpOwner {subSysTmp};
     std::vector<char> subSysSolved;
     const int res = solveRedundancyConfirmation(clistTmp, pdiagnoselist, alg, subSysTmp, subSysSolved);
     // Upstream continues only when the one solve succeeded. Componentwise, the components that
@@ -6634,7 +6652,7 @@ void System::identifyConflictingRedundantFromGroups(
             constrNum--;
         }
     }
-    deleteAllContent(subSysTmp);
+    subSysTmpOwner.release();
 
     // simplified output of conflicting tags
     SET_I conflictingTagsSet;
